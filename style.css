@@ -808,6 +808,30 @@ button {
     linear-gradient(180deg, #e6effb 0%, #d6e4f3 100%);
 }
 
+.showcase-card.icon-tone-rainy,
+.showcase-card.icon-tone-thunder {
+  color: #f8fbff;
+  border-color: rgba(151, 185, 219, 0.56);
+  background:
+    radial-gradient(circle at 24% 16%, rgba(255, 255, 255, 0.2), transparent 18%),
+    linear-gradient(180deg, #284762 0%, #132a41 100%);
+}
+
+.showcase-card.icon-tone-thunder {
+  background:
+    radial-gradient(circle at 24% 16%, rgba(255, 255, 255, 0.18), transparent 18%),
+    linear-gradient(180deg, #29324b 0%, #111827 100%);
+}
+
+.showcase-card.icon-tone-rainy .showcase-card-subtitle,
+.showcase-card.icon-tone-rainy .showcase-card-label,
+.showcase-card.icon-tone-rainy .showcase-card-risk,
+.showcase-card.icon-tone-thunder .showcase-card-subtitle,
+.showcase-card.icon-tone-thunder .showcase-card-label,
+.showcase-card.icon-tone-thunder .showcase-card-risk {
+  color: rgba(248, 251, 255, 0.86);
+}
+
 .showcase-card > * {
   position: relative;
   z-index: 1;

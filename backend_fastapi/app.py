@@ -2,8 +2,9 @@ import json
 from pathlib import Path
 from typing import Any, Dict, Optional, Union
 
-from fastapi import Depends, FastAPI, Header, HTTPException, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Response, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 
 from backend_core.schemas import (
@@ -54,6 +55,24 @@ app = FastAPI(
 ROOT = Path(__file__).resolve().parent.parent
 BUNDLED_PUBLIC_PREDICTIONS_PATH = ROOT / "frontend-public" / "data" / "east-jakarta-predictions.json"
 TEMPLATE_PREDICTIONS_PATH = ROOT / "data" / "east-jakarta-template.json"
+
+
+def get_static_cache_headers(asset_path: str) -> Dict[str, str]:
+    normalized_path = asset_path.strip().lstrip("/").lower()
+    suffix = Path(normalized_path).suffix
+
+    if normalized_path in {"index.html", "admin.html", "data/east-jakarta-predictions.json"}:
+        return {"Cache-Control": "no-cache"}
+    if suffix == ".geojson":
+        return {"Cache-Control": "public, max-age=86400"}
+    if suffix in {".png", ".jpg", ".jpeg", ".webp", ".svg", ".ico", ".woff", ".woff2"}:
+        return {"Cache-Control": "public, max-age=604800"}
+    if normalized_path.startswith("react-assets/") or suffix in {".js", ".css"}:
+        return {"Cache-Control": "public, max-age=300, must-revalidate"}
+    return {"Cache-Control": "no-cache"}
+
+
+app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=5)
 
 allowed_origins = get_cors_origins()
 if allowed_origins:
@@ -117,7 +136,7 @@ def build_admin_html_response(authorization: Optional[str]) -> Union[FileRespons
             headers={"WWW-Authenticate": 'Basic realm="FloodGIS Admin"'},
         )
 
-    return FileResponse(ROOT / "admin.html")
+    return FileResponse(ROOT / "admin.html", headers=get_static_cache_headers("admin.html"))
 
 
 def _serialize_admin_overrides_for_client() -> Dict[str, Dict[str, Any]]:
@@ -237,7 +256,8 @@ def get_live_predictions() -> Dict[str, Any]:
 
 
 @app.get("/api/geojson")
-def get_geojson() -> Dict[str, Any]:
+def get_geojson(response: Response) -> Dict[str, Any]:
+    response.headers["Cache-Control"] = "public, max-age=86400"
     return get_geojson_payload()
 
 
@@ -365,7 +385,7 @@ def publish_admin_predictions() -> PublishResponse:
 
 @app.get("/", include_in_schema=False, response_model=None)
 def serve_root() -> FileResponse:
-    return FileResponse(ROOT / "index.html")
+    return FileResponse(ROOT / "index.html", headers=get_static_cache_headers("index.html"))
 
 
 @app.get("/admin.html", include_in_schema=False, response_model=None)
@@ -396,4 +416,4 @@ def serve_static_asset(asset_path: str, authorization: Optional[str] = Header(de
     if not candidate_path.exists() or not candidate_path.is_file():
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File tidak ditemukan.")
 
-    return FileResponse(candidate_path)
+    return FileResponse(candidate_path, headers=get_static_cache_headers(normalized_path))

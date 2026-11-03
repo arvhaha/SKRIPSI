@@ -1,9 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import L from 'leaflet';
-import 'leaflet.heat';
-
-import fallbackPrediction from '../../../data/east-jakarta-predictions.json';
-import fallbackGeojsonUrl from '../../../data/jkt.geojson?url';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 
 import { brandAssets } from '../shared/assets';
 import {
@@ -19,10 +14,7 @@ import {
   getPredictedClassConfidencePercentValue,
   getPublicPayloadMode,
   getPublicPayloadStatus,
-  getRainfallDisplayValue,
-  getRiskColor,
   getRiskTone,
-  getSemanticRiskLevelLabel,
   getShowcaseFloodRiskLine,
   getShowcaseForecastDate,
   getShowcaseIconSpec,
@@ -35,9 +27,10 @@ import {
   buildGeoJsonEndpoints,
   buildPredictionEndpoints,
   buildPublicPredictionSnapshotEndpoints,
-  fetchFirstAvailable,
-  fetchJson
+  fetchFirstAvailable
 } from '../shared/api';
+
+const PublicRiskMap = lazy(() => import('./PublicRiskMap'));
 
 const PUBLIC_RISK_FILTERS = [
   { key: 'all', label: 'Semua', match: () => true },
@@ -86,27 +79,67 @@ const PUBLIC_FAQ_ITEMS = [
   }
 ];
 
+const LOCAL_DEMO_CARD_VARIANTS = [
+  { token: 'makasar', temperature: 28, rainLabel: 'Cerah', riskLevel: 1, riskScorePercent: 16 },
+  { token: 'cipayung', temperature: 29, rainLabel: 'Cerah', riskLevel: 1, riskScorePercent: 18 },
+  { token: 'pasar rebo', temperature: 30, rainLabel: 'Hujan Ringan', riskLevel: 2, riskScorePercent: 22 },
+  { token: 'cakung', temperature: 28, rainLabel: 'Cerah', riskLevel: 1, riskScorePercent: 14 },
+  { token: 'jatinegara', temperature: 30, rainLabel: 'Hujan Sedang', riskLevel: 3, riskScorePercent: 41 },
+  { token: 'matraman', temperature: 29, rainLabel: 'Lebat / Ekstrem', riskLevel: 4, riskScorePercent: 68 },
+  { token: 'kramat jati', temperature: 28, rainLabel: 'Cerah', riskLevel: 1, riskScorePercent: 16 },
+  { token: 'pulo gadung', temperature: 31, rainLabel: 'Hujan Ringan', riskLevel: 2, riskScorePercent: 27 }
+];
+
+const LOCAL_DEMO_RISK_LABELS = {
+  1: 'Level 1: Sangat Rendah',
+  2: 'Level 2: Ringan',
+  3: 'Level 3: Sedang',
+  4: 'Level 4: Tinggi'
+};
+
+function isLocalDemoCardsMode() {
+  if (typeof window === 'undefined') {
+    return false;
+  }
+
+  const params = new URLSearchParams(window.location.search);
+  const isLocalHost = ['localhost', '127.0.0.1'].includes(window.location.hostname);
+  return isLocalHost && params.get('demoCards') === '1';
+}
+
+function applyLocalDemoCardVariant(district) {
+  if (!district || !isLocalDemoCardsMode()) {
+    return district;
+  }
+
+  const normalizedName = normalizeDistrictToken(district.name || district.label);
+  const variant = LOCAL_DEMO_CARD_VARIANTS.find(item => item.token === normalizedName);
+  if (!variant) {
+    return district;
+  }
+
+  const riskScore = variant.riskScorePercent / 100;
+  return {
+    ...district,
+    latestObservedTemperatureC: variant.temperature,
+    predictedRainfallLabel: variant.rainLabel,
+    riskCategory: variant.rainLabel,
+    webgisLevel: variant.riskLevel,
+    webgisLevelLabel: LOCAL_DEMO_RISK_LABELS[variant.riskLevel] || district.webgisLevelLabel,
+    riskScore,
+    riskScorePercent: variant.riskScorePercent
+  };
+}
+
 function buildPredictionCandidates() {
   return [
     ...buildPredictionEndpoints().map(url => ({ url })),
-    ...buildPublicPredictionSnapshotEndpoints().map(url => ({ url })),
-    {
-      label: 'bundled-prediction-fallback',
-      sourceUrl: 'bundled-prediction-fallback',
-      load: async () => fallbackPrediction
-    }
+    ...buildPublicPredictionSnapshotEndpoints().map(url => ({ url }))
   ];
 }
 
 function buildGeojsonCandidates() {
-  return [
-    ...buildGeoJsonEndpoints().map(url => ({ url })),
-    {
-      label: 'bundled-geojson-fallback',
-      sourceUrl: 'bundled-geojson-fallback',
-      load: () => fetchJson(fallbackGeojsonUrl)
-    }
-  ];
+  return buildGeoJsonEndpoints().map(url => ({ url }));
 }
 
 function getDistrictForecastForDay(district, dayOffset) {
@@ -118,17 +151,17 @@ function getDistrictForecastForDay(district, dayOffset) {
 function buildDisplayDistrict(district, dayOffset) {
   const forecastPayload = getDistrictForecastForDay(district, dayOffset);
   if (!forecastPayload) {
-    return district;
+    return applyLocalDemoCardVariant(district);
   }
 
-  return {
+  return applyLocalDemoCardVariant({
     ...district,
     ...forecastPayload,
     name: district.name,
     label: district.label || district.name,
     forecasts: district.forecasts || [],
     availableForecastDays: district.availableForecastDays || []
-  };
+  });
 }
 
 function maxSafeDayOffset(value) {
@@ -430,246 +463,6 @@ function RiskTrendCard({ trendSeries, isLoading }) {
   );
 }
 
-function PublicRiskMap({ geojson, districts, selectedKey, onSelect }) {
-  const mapContainerRef = useRef(null);
-  const mapRef = useRef(null);
-  const layerStateRef = useRef({
-    geojsonLayer: null,
-    heatOverlay: null,
-    layersControl: null,
-    legendControl: null,
-    layerByKey: new Map()
-  });
-
-  useEffect(() => {
-    if (!mapContainerRef.current || mapRef.current) {
-      return undefined;
-    }
-
-    const map = L.map(mapContainerRef.current).setView([-6.225, 106.925], 11);
-
-    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-      attribution: '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">OpenStreetMap</a> contributors',
-      maxZoom: 19
-    }).addTo(map);
-
-    L.control.scale({ imperial: false }).addTo(map);
-    mapRef.current = map;
-
-    return () => {
-      map.remove();
-      mapRef.current = null;
-    };
-  }, []);
-
-  useEffect(() => {
-    if (!mapRef.current || !geojson?.features?.length || !districts.length) {
-      return;
-    }
-
-    const map = mapRef.current;
-    const state = layerStateRef.current;
-    const districtLookup = new Map(districts.map(district => [normalizeDistrictToken(district.name), district]));
-
-    state.geojsonLayer?.remove();
-    state.heatOverlay?.remove();
-    state.layersControl?.remove();
-    state.legendControl?.remove();
-    state.layerByKey = new Map();
-
-    const getFeatureStyle = feature => {
-      const featureKey = normalizeDistrictToken(feature?.properties?.name || '');
-      const district = districtLookup.get(featureKey);
-
-      return {
-        fillColor: district ? getRiskColor(district) : '#94a3b8',
-        weight: 1.4,
-        color: '#ffffff',
-        dashArray: '3',
-        fillOpacity: 0.76
-      };
-    };
-
-    const popupContent = district => {
-      const forecastText = district.forecastLabel || 'Prediksi aktif';
-      const semanticRiskLabel = getSemanticRiskLevelLabel(district);
-      const riskInfo = semanticRiskLabel ? `<br>Tingkat risiko: ${semanticRiskLabel}` : '';
-      const drainageInfo = district.drainageCondition ? `<br>Drainase: ${district.drainageCondition}` : '';
-
-      return `
-        <strong>${district.label}</strong><br>
-        ${forecastText}: ${getRainfallDisplayValue(district)}
-        ${drainageInfo}
-        ${riskInfo}
-      `;
-    };
-
-    state.geojsonLayer = L.geoJSON(geojson, {
-      style: getFeatureStyle,
-      onEachFeature: (feature, layer) => {
-        const key = normalizeDistrictToken(feature?.properties?.name || '');
-        const district = districtLookup.get(key);
-
-        if (!district) {
-          return;
-        }
-
-        state.layerByKey.set(key, layer);
-        layer.bindPopup(popupContent(district));
-        layer.on({
-          mouseover: event => {
-            event.target.setStyle({
-              weight: 3,
-              color: '#17324d',
-              fillOpacity: 0.9
-            });
-
-            if (!L.Browser.ie && !L.Browser.opera && !L.Browser.edge) {
-              event.target.bringToFront();
-            }
-          },
-          mouseout: () => {
-            state.geojsonLayer?.eachLayer(eachLayer => {
-              eachLayer.setStyle(getFeatureStyle(eachLayer.feature));
-            });
-          },
-          click: () => {
-            onSelect(key);
-            layer.openPopup();
-          }
-        });
-      }
-    }).addTo(map);
-
-    const heatPoints = districts.map(district => {
-      const layer = state.layerByKey.get(normalizeDistrictToken(district.name));
-      const center = layer?.getBounds?.().getCenter?.();
-      return center ? [center.lat, center.lng, Number(district.riskScore) || 0] : null;
-    }).filter(Boolean);
-
-    const heatLayer = L.heatLayer(heatPoints, {
-      radius: 42,
-      blur: 30,
-      minOpacity: 0.4,
-      maxZoom: 13,
-      gradient: {
-        0.2: '#2f9e44',
-        0.55: '#f0c419',
-        1: '#e03131'
-      }
-    });
-
-    const labelLayer = L.layerGroup(
-      districts.map(district => {
-        const layer = state.layerByKey.get(normalizeDistrictToken(district.name));
-        const center = layer?.getBounds?.().getCenter?.();
-
-        if (!center) {
-          return null;
-        }
-
-        const marker = L.circleMarker(center, {
-          radius: 7,
-          weight: 1.5,
-          color: '#ffffff',
-          fillColor: getRiskColor(district),
-          fillOpacity: 0.98
-        });
-
-        marker.bindTooltip(district.label, {
-          permanent: true,
-          direction: 'top',
-          offset: [0, -12],
-          className: 'heat-label'
-        });
-        marker.bindPopup(popupContent(district));
-        marker.on('click', () => onSelect(normalizeDistrictToken(district.name)));
-        return marker;
-      }).filter(Boolean)
-    );
-
-    state.heatOverlay = L.layerGroup([heatLayer, labelLayer]).addTo(map);
-
-    state.layersControl = L.control.layers(
-      {},
-      {
-        'Peta Tematik Risiko': state.geojsonLayer,
-        'Overlay Heatmap + Label': state.heatOverlay
-      },
-      { collapsed: true }
-    ).addTo(map);
-
-    state.legendControl = L.control({ position: 'bottomright' });
-    state.legendControl.onAdd = () => {
-      const container = L.DomUtil.create('div', 'map-risk-legend');
-      container.innerHTML = `
-        <strong>Legenda Risiko</strong>
-        <ul>
-          <li><span class="map-risk-legend-swatch level-1"></span>Level 1: Sangat Rendah</li>
-          <li><span class="map-risk-legend-swatch level-2"></span>Level 2: Ringan</li>
-          <li><span class="map-risk-legend-swatch level-3"></span>Level 3: Sedang</li>
-          <li><span class="map-risk-legend-swatch level-4"></span>Level 4: Tinggi</li>
-        </ul>
-      `;
-      L.DomEvent.disableClickPropagation(container);
-      return container;
-    };
-    state.legendControl.addTo(map);
-
-    const bounds = state.geojsonLayer.getBounds();
-    if (bounds.isValid()) {
-      map.fitBounds(bounds, { padding: [26, 26] });
-    }
-  }, [geojson, districts, onSelect]);
-
-  useEffect(() => {
-    if (!mapContainerRef.current || !mapRef.current || typeof ResizeObserver === 'undefined') {
-      return undefined;
-    }
-
-    const observer = new ResizeObserver(() => {
-      mapRef.current?.invalidateSize();
-    });
-
-    observer.observe(mapContainerRef.current);
-
-    return () => {
-      observer.disconnect();
-    };
-  }, []);
-
-  useEffect(() => {
-    if (!selectedKey || !mapRef.current || !layerStateRef.current.geojsonLayer) {
-      return;
-    }
-
-    const layer = layerStateRef.current.layerByKey.get(selectedKey);
-    if (!layer) {
-      return;
-    }
-
-    layerStateRef.current.geojsonLayer.eachLayer(eachLayer => {
-      const eachKey = normalizeDistrictToken(eachLayer.feature?.properties?.name || '');
-      const district = districts.find(item => normalizeDistrictToken(item.name) === eachKey);
-      eachLayer.setStyle({
-        fillColor: district ? getRiskColor(district) : '#94a3b8',
-        weight: eachKey === selectedKey ? 3 : 1.4,
-        color: eachKey === selectedKey ? '#17324d' : '#ffffff',
-        dashArray: eachKey === selectedKey ? '' : '3',
-        fillOpacity: eachKey === selectedKey ? 0.88 : 0.76
-      });
-    });
-
-    mapRef.current.flyToBounds(layer.getBounds(), {
-      padding: [36, 36],
-      duration: 0.8
-    });
-    layer.openPopup();
-  }, [districts, selectedKey]);
-
-  return <div id="map" ref={mapContainerRef} />;
-}
-
 function MetricInfoCard({ label, value }) {
   return (
     <div className="detail-metric-card">
@@ -810,6 +603,7 @@ export default function PublicApp() {
   const [riskTrendHistory, setRiskTrendHistory] = useState([]);
   const [riskTrendLoading, setRiskTrendLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
+  const [mapErrorMessage, setMapErrorMessage] = useState('');
   const cardsTrackRef = useRef(null);
 
   useEffect(() => {
@@ -819,17 +613,13 @@ export default function PublicApp() {
   useEffect(() => {
     let cancelled = false;
 
-    Promise.all([
-      fetchFirstAvailable(buildGeojsonCandidates(), 'GeoJSON Jakarta Timur gagal dimuat.'),
-      fetchFirstAvailable(buildPredictionCandidates(), 'Prediksi aktif gagal dimuat.')
-    ])
-      .then(([geojsonResult, predictionResult]) => {
+    fetchFirstAvailable(buildPredictionCandidates(), 'Prediksi aktif gagal dimuat.')
+      .then(predictionResult => {
         if (cancelled) {
           return;
         }
 
         const predictionPayload = predictionResult.payload;
-        const filteredGeojson = filterEastJakartaGeojson(geojsonResult.payload, predictionPayload.districts || []);
         const requestedDistrict = new URLSearchParams(window.location.search).get('district');
         const requestedDay = new URLSearchParams(window.location.search).get('day');
         const requestedKey = normalizeDistrictToken(requestedDistrict || '');
@@ -849,7 +639,6 @@ export default function PublicApp() {
           district => normalizeDistrictToken(district.name) === requestedKey
         ) || sortedDistricts[0];
 
-        setGeojson(filteredGeojson);
         setPayload(predictionPayload);
         setSourceUrl(predictionResult.sourceUrl);
         setSelectedForecastDay(initialForecastDay);
@@ -859,7 +648,23 @@ export default function PublicApp() {
       .catch(error => {
         console.error('Gagal memuat frontend React publik:', error);
         if (!cancelled) {
-          setErrorMessage('Gagal memuat data. Backend live dan file JSON cadangan sama-sama tidak bisa dibaca, jadi peta belum dapat ditampilkan.');
+          setErrorMessage('Gagal memuat prediksi. Backend live dan file JSON cadangan sama-sama tidak dapat dibaca.');
+        }
+      });
+
+    fetchFirstAvailable(buildGeojsonCandidates(), 'GeoJSON Jakarta Timur gagal dimuat.')
+      .then(geojsonResult => {
+        if (cancelled) {
+          return;
+        }
+
+        setGeojson(geojsonResult.payload);
+        setMapErrorMessage('');
+      })
+      .catch(error => {
+        console.error('Gagal memuat GeoJSON Jakarta Timur:', error);
+        if (!cancelled) {
+          setMapErrorMessage('Batas wilayah peta gagal dimuat. Ringkasan prediksi tetap dapat digunakan.');
         }
       });
 
@@ -880,6 +685,9 @@ export default function PublicApp() {
   }, [selectedForecastDay, selectedKey]);
 
   const baseDistricts = payload?.districts || [];
+  const mapGeojson = geojson && baseDistricts.length
+    ? filterEastJakartaGeojson(geojson, baseDistricts)
+    : null;
   const forecastDays = [...(payload?.forecastDays || [])].sort(
     (left, right) => maxSafeDayOffset(left?.dayOffset) - maxSafeDayOffset(right?.dayOffset)
   );
@@ -918,6 +726,7 @@ export default function PublicApp() {
   const mapSubtitle = selectedDistrict
     ? `${selectedDistrict.label}${selectedDistrict.forecastLabel ? ` (${selectedDistrict.forecastLabel})` : ''} sedang ditampilkan sebagai wilayah fokus.`
     : `Menampilkan ${filteredDistricts.length} kecamatan berdasarkan prediksi aktif dan kondisi wilayah terbaru.`;
+  const visibleMapError = errorMessage || mapErrorMessage;
 
   const statRefreshParts = [];
   if (freshnessInfo?.forecastValue) {
@@ -1167,22 +976,30 @@ export default function PublicApp() {
             <div className="map-panel-head">
               <div>
                 <h2>Peta Risiko Banjir</h2>
-                <p>{errorMessage ? 'Terjadi kendala saat memuat peta atau data prediksi.' : mapSubtitle}</p>
+                <p>{visibleMapError ? 'Terjadi kendala saat memuat peta atau data prediksi.' : mapSubtitle}</p>
               </div>
-              <div className={`status-pill ${sourceStatus.tone}`.trim()}>{errorMessage ? 'Gagal memuat' : sourceStatus.text}</div>
+              <div className={`status-pill ${sourceStatus.tone}`.trim()}>{visibleMapError ? 'Gagal memuat' : sourceStatus.text}</div>
             </div>
 
-            {errorMessage || !geojson ? (
+            {visibleMapError || !mapGeojson ? (
               <div className="detail-content">
-                <div className="empty-state">{errorMessage || 'Memuat peta...'}</div>
+                <div className="empty-state">{visibleMapError || 'Memuat peta...'}</div>
               </div>
             ) : (
-              <PublicRiskMap
-                geojson={geojson}
-                districts={filteredDistricts}
-                selectedKey={selectedKey}
-                onSelect={handleSelectDistrict}
-              />
+              <Suspense
+                fallback={(
+                  <div className="detail-content">
+                    <div className="empty-state">Menyiapkan peta interaktif...</div>
+                  </div>
+                )}
+              >
+                <PublicRiskMap
+                  geojson={mapGeojson}
+                  districts={filteredDistricts}
+                  selectedKey={selectedKey}
+                  onSelect={handleSelectDistrict}
+                />
+              </Suspense>
             )}
           </div>
 
