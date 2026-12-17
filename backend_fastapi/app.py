@@ -38,7 +38,7 @@ from backend_core.services.prediction_history_service import (
     get_prediction_run_history,
 )
 from backend_core.services.publication_service import get_publication_summary
-from backend_core.services.refresh_service import refresh_live_prediction_sources
+from backend_core.services.refresh_service import ensure_live_prediction_sources_fresh
 from backend_core.services.runtime_service import (
     get_application_name,
     get_cors_origins,
@@ -346,7 +346,11 @@ def save_admin_override(payload: AdminOverrideRequest) -> AdminOverrideResponse:
 )
 def refresh_admin_predictions() -> GenericStatusResponse:
     try:
-        result = refresh_live_prediction_sources()
+        result = ensure_live_prediction_sources_fresh(
+            trigger="admin_manual_refresh",
+            force=True,
+            raise_on_error=True,
+        )
     except Exception as error:  # pragma: no cover - defensive response
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
