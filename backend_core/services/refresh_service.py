@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 from datetime import datetime, timedelta
 from typing import Any, Dict
 from zoneinfo import ZoneInfo
@@ -27,6 +28,9 @@ AUTO_REFRESH_COOLDOWN_SECONDS = max(
     int(os.getenv("FLOODGIS_AUTO_REFRESH_COOLDOWN_SECONDS", "1800")),
 )
 AUTO_REFRESH_STATE_PATH = DATA_DIR / "auto_refresh_state.json"
+ACTIVE_REFRESH_STATUSES = {"queued", "running"}
+ACTIVE_REFRESH_MAX_AGE_SECONDS = DEFAULT_REFRESH_TIMEOUT_SECONDS + 60
+_REFRESH_QUEUE_LOCK = threading.Lock()
 
 
 def _read_auto_refresh_state() -> Dict[str, Any]:
@@ -45,6 +49,88 @@ def _write_auto_refresh_state(state: Dict[str, Any]) -> None:
         json.dumps(state, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
+
+
+def _has_active_refresh(state: Dict[str, Any]) -> bool:
+    if state.get("lastAttemptStatus") not in ACTIVE_REFRESH_STATUSES:
+        return False
+
+    last_attempt_at = _parse_state_timestamp(state.get("lastAttemptAt"))
+    if last_attempt_at is None:
+        return False
+
+    now = datetime.now(ZoneInfo(AUTO_REFRESH_TIMEZONE))
+    return (now - last_attempt_at).total_seconds() <= ACTIVE_REFRESH_MAX_AGE_SECONDS
+
+
+def queue_admin_refresh(trigger: str = "admin_manual_refresh") -> Dict[str, Any]:
+    """Reserve one background refresh without running the expensive job inline."""
+    with _REFRESH_QUEUE_LOCK:
+        current_state = _read_auto_refresh_state()
+        if _has_active_refresh(current_state):
+            current_status = current_state.get("lastAttemptStatus", "running")
+            return {
+                "status": current_status,
+                "alreadyRunning": True,
+                "message": "Refresh sumber data masih berjalan. Tunggu hingga proses selesai.",
+            }
+
+        latest_dataset_date = _get_latest_dataset_observation_date()
+        target_observation_date = _get_target_observation_date()
+        queued_at = datetime.now(ZoneInfo(AUTO_REFRESH_TIMEZONE)).isoformat()
+        _write_auto_refresh_state(
+            {
+                "lastAttemptAt": queued_at,
+                "lastAttemptTrigger": trigger,
+                "lastAttemptStatus": "queued",
+                "targetObservationDate": target_observation_date.isoformat(),
+                "latestDatasetDateBefore": (
+                    latest_dataset_date.isoformat() if latest_dataset_date else None
+                ),
+            }
+        )
+
+    return {
+        "status": "queued",
+        "alreadyRunning": False,
+        "message": "Refresh masuk antrean dan diproses di background.",
+    }
+
+
+def run_admin_refresh_job(trigger: str = "admin_manual_refresh") -> Dict[str, Any]:
+    return ensure_live_prediction_sources_fresh(
+        trigger=trigger,
+        force=True,
+        raise_on_error=False,
+    )
+
+
+def get_admin_refresh_status() -> Dict[str, Any]:
+    state = _read_auto_refresh_state()
+    refresh_status = str(state.get("lastAttemptStatus") or "idle")
+
+    if refresh_status in ACTIVE_REFRESH_STATUSES and not _has_active_refresh(state):
+        refresh_status = "error"
+        message = "Proses refresh sebelumnya terhenti. Silakan jalankan refresh kembali."
+    elif refresh_status == "queued":
+        message = "Refresh masuk antrean dan segera dijalankan."
+    elif refresh_status == "running":
+        message = "Sumber data sedang diperbarui dan model sedang dijalankan."
+    elif refresh_status == "success":
+        latest_date = state.get("latestDatasetDateAfter")
+        message = state.get("lastMessage") or "Refresh sumber data berhasil."
+        if latest_date:
+            message = f"{message} Observasi terbaru: {latest_date}."
+    elif refresh_status == "error":
+        message = state.get("lastError") or "Refresh sumber data gagal dijalankan."
+    else:
+        refresh_status = "idle"
+        message = "Belum ada proses refresh manual."
+
+    return {
+        "status": refresh_status,
+        "message": message,
+    }
 
 
 def _parse_state_timestamp(value: Any) -> datetime | None:
@@ -166,7 +252,7 @@ def refresh_live_prediction_sources() -> Dict[str, Any]:
 
     return {
         "status": "ok",
-        "message": "Sumber data, draft admin, dan payload homepage berhasil direfresh otomatis dari backend.",
+        "message": "Sumber data dan draft admin berhasil diperbarui dari backend.",
         "stdout": stdout,
     }
 
@@ -177,23 +263,26 @@ def ensure_live_prediction_sources_fresh(
     force: bool = False,
     raise_on_error: bool = False,
 ) -> Dict[str, Any]:
-    should_refresh, details = _should_auto_refresh(force=force)
-    if not should_refresh:
-        return {
-            "status": "skipped",
-            "trigger": trigger,
-            **details,
-        }
+    # Reserve the refresh while holding the same lock used by manual queueing.
+    # The expensive subprocess runs after releasing the lock.
+    with _REFRESH_QUEUE_LOCK:
+        should_refresh, details = _should_auto_refresh(force=force)
+        if not should_refresh:
+            return {
+                "status": "skipped",
+                "trigger": trigger,
+                **details,
+            }
 
-    started_at = datetime.now(ZoneInfo(AUTO_REFRESH_TIMEZONE)).isoformat()
-    state = {
-        "lastAttemptAt": started_at,
-        "lastAttemptTrigger": trigger,
-        "lastAttemptStatus": "running",
-        "targetObservationDate": details.get("targetObservationDate"),
-        "latestDatasetDateBefore": details.get("latestDatasetDate"),
-    }
-    _write_auto_refresh_state(state)
+        started_at = datetime.now(ZoneInfo(AUTO_REFRESH_TIMEZONE)).isoformat()
+        state = {
+            "lastAttemptAt": started_at,
+            "lastAttemptTrigger": trigger,
+            "lastAttemptStatus": "running",
+            "targetObservationDate": details.get("targetObservationDate"),
+            "latestDatasetDateBefore": details.get("latestDatasetDate"),
+        }
+        _write_auto_refresh_state(state)
 
     try:
         result = refresh_live_prediction_sources()

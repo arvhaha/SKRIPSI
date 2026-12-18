@@ -31,6 +31,7 @@ import {
   getConfiguredPublicBaseUrl,
   postJson
 } from '../shared/api';
+import { waitForAdminRefresh } from './refresh';
 
 const ADMIN_FRONTEND_VERSION = '2026-07-29-admin-3day-history-1';
 
@@ -482,11 +483,25 @@ export default function AdminApp() {
 
   const handleRefreshModel = async () => {
     setBusy(true);
-    setMessage({ text: 'Mengupdate sumber data dan membangun ulang payload publik otomatis...', tone: '' });
+    setMessage({ text: 'Mengantrekan pembaruan sumber data dan model...', tone: '' });
 
     try {
       const response = await postJson(buildApiUrl('api/admin/refresh'), {});
-      await loadPayload(response.message || 'Draft admin dan homepage berhasil direfresh otomatis dari backend.');
+      setMessage({ text: response.message || 'Refresh sedang diproses di background.', tone: '' });
+
+      const completed = await waitForAdminRefresh({
+        loadStatus: () => fetchJson(buildApiUrl('api/admin/refresh/status')),
+        onStatus: refreshStatus => {
+          setMessage({
+            text: refreshStatus.message || 'Refresh sedang diproses di background.',
+            tone: ''
+          });
+        }
+      });
+
+      await loadPayload(
+        `${completed.message || 'Refresh berhasil.'} Review hasilnya, lalu publish untuk memperbarui halaman publik.`
+      );
     } catch (error) {
       console.error('Gagal refresh sumber data backend:', error);
       setMessage({ text: error.message || 'Refresh sumber data backend gagal dijalankan.', tone: 'error' });
@@ -573,7 +588,7 @@ export default function AdminApp() {
             <div className="admin-topbar-copy">
               <p className="eyebrow">Panel Admin</p>
               <h1>FloodGIS Jakarta Timur</h1>
-              <p className="hero-text">Panel review internal untuk cek draft backend, override drainase publik, dan memantau hasil otomatis yang langsung dibaca homepage.</p>
+              <p className="hero-text">Panel review internal untuk cek draft backend, override drainase publik, lalu mempublish hasil yang sudah diverifikasi ke homepage.</p>
             </div>
 
             <div className="admin-toolbar-actions admin-topbar-actions">

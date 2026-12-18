@@ -2,7 +2,7 @@ import json
 from pathlib import Path
 from typing import Any, Dict, Optional, Union
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Response, status
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
@@ -38,7 +38,11 @@ from backend_core.services.prediction_history_service import (
     get_prediction_run_history,
 )
 from backend_core.services.publication_service import get_publication_summary
-from backend_core.services.refresh_service import ensure_live_prediction_sources_fresh
+from backend_core.services.refresh_service import (
+    get_admin_refresh_status as get_admin_refresh_status_payload,
+    queue_admin_refresh,
+    run_admin_refresh_job,
+)
 from backend_core.services.runtime_service import (
     get_application_name,
     get_cors_origins,
@@ -342,25 +346,28 @@ def save_admin_override(payload: AdminOverrideRequest) -> AdminOverrideResponse:
 @app.post(
     "/api/admin/refresh",
     response_model=GenericStatusResponse,
+    status_code=status.HTTP_202_ACCEPTED,
     dependencies=[Depends(enforce_admin_api_access)],
 )
-def refresh_admin_predictions() -> GenericStatusResponse:
-    try:
-        result = ensure_live_prediction_sources_fresh(
-            trigger="admin_manual_refresh",
-            force=True,
-            raise_on_error=True,
-        )
-    except Exception as error:  # pragma: no cover - defensive response
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Refresh sumber data backend gagal dijalankan. {error}",
-        ) from error
+def refresh_admin_predictions(background_tasks: BackgroundTasks) -> GenericStatusResponse:
+    result = queue_admin_refresh(trigger="admin_manual_refresh")
+    if not result.get("alreadyRunning"):
+        background_tasks.add_task(run_admin_refresh_job, "admin_manual_refresh")
 
     return GenericStatusResponse(
-        status=result.get("status", "ok"),
-        message=result.get("message", "Refresh backend selesai dijalankan."),
+        status=result.get("status", "queued"),
+        message=result.get("message", "Refresh backend masuk antrean."),
     )
+
+
+@app.get(
+    "/api/admin/refresh/status",
+    response_model=GenericStatusResponse,
+    dependencies=[Depends(enforce_admin_api_access)],
+)
+def get_admin_refresh_status() -> GenericStatusResponse:
+    result = get_admin_refresh_status_payload()
+    return GenericStatusResponse(**result)
 
 
 @app.post(
